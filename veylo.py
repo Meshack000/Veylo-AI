@@ -1,4 +1,5 @@
 import asyncio
+import msvcrt
 import os
 import shutil
 import subprocess
@@ -27,6 +28,8 @@ client = genai.Client(
     http_options={"api_version": "v1beta"},
 )
 pending_power_action: str | None = None
+is_veylo_speaking = False
+speaking_generation = 0
 
 
 def _location_path(location: str) -> Path:
@@ -458,29 +461,95 @@ tool_map = {function.__name__: function for function in tool_functions}
 
 async def _send_microphone(session: object, input_stream: pyaudio.Stream) -> None:
     """Continuously stream default-microphone PCM audio to Gemini Live."""
+    global is_veylo_speaking
     while True:
         data = await asyncio.to_thread(
             input_stream.read,
-            1024,
+            512,
             exception_on_overflow=False,
         )
-        await session.send_realtime_input(
-            audio={"data": data, "mime_type": "audio/pcm"}
-        )
+        if not is_veylo_speaking:
+            await session.send_realtime_input(
+                audio={"data": data, "mime_type": "audio/pcm"}
+            )
+
+
+def _flush_output_queue(
+    output_stream_holder: dict[str, object],
+    audio: pyaudio.PyAudio,
+) -> None:
+    """Close the old output stream and reopen it to discard queued speaker audio."""
+    old_stream = output_stream_holder.get("stream")
+    if old_stream is not None:
+        try:
+            old_stream.close()
+        except OSError as exc:
+            print(f"Could not close old output stream: {exc}")
+
+    output_stream_holder["stream"] = audio.open(
+        format=pyaudio.paInt16,
+        channels=1,
+        rate=24000,
+        output=True,
+        frames_per_buffer=256,
+    )
+
+
+async def _cooldown_after_speech(generation: int) -> None:
+    """Let speaker echo fade before sending microphone audio again."""
+    global is_veylo_speaking
+    await asyncio.sleep(0.35)
+    if generation == speaking_generation and is_veylo_speaking:
+        is_veylo_speaking = False
+
+
+async def _interrupt_monitor(
+    output_stream_holder: dict[str, object],
+    audio: pyaudio.PyAudio,
+) -> None:
+    """Clear speaker output when Spacebar is pressed during Veylo speech."""
+    global is_veylo_speaking, speaking_generation
+    while True:
+        if is_veylo_speaking and await asyncio.to_thread(msvcrt.kbhit):
+            key = await asyncio.to_thread(msvcrt.getwch)
+            if key == " ":
+                try:
+                    await asyncio.to_thread(
+                        _flush_output_queue,
+                        output_stream_holder,
+                        audio,
+                    )
+                except OSError as exc:
+                    print(f"Could not flush speaker output: {exc}")
+                    await asyncio.sleep(0.02)
+                    continue
+                speaking_generation += 1
+                is_veylo_speaking = False
+        await asyncio.sleep(0.02)
 
 
 async def _receive_gemini(
     session: object,
-    output_stream: pyaudio.Stream,
+    output_stream_holder: dict[str, object],
+    audio: pyaudio.PyAudio,
 ) -> None:
     """Play Gemini Live audio, print transcripts, and execute tool calls."""
+    global is_veylo_speaking, speaking_generation
     async for response in session.receive():
         server_content = response.server_content
+        turn_complete = False
         if server_content is not None:
             if server_content.interrupted:
-                if output_stream.is_active():
-                    output_stream.stop_stream()
-                output_stream.start_stream()
+                try:
+                    await asyncio.to_thread(
+                        _flush_output_queue,
+                        output_stream_holder,
+                        audio,
+                    )
+                except OSError as exc:
+                    print(f"Could not flush interrupted speaker output: {exc}")
+                speaking_generation += 1
+                is_veylo_speaking = False
 
             if (
                 server_content.input_transcription
@@ -492,10 +561,26 @@ async def _receive_gemini(
                 and server_content.output_transcription.text
             ):
                 print(f"Veylo: {server_content.output_transcription.text}")
+            turn_complete = bool(server_content.turn_complete)
 
         audio_data = response.data
         if audio_data:
-            await asyncio.to_thread(output_stream.write, audio_data)
+            is_veylo_speaking = True
+            speaking_generation += 1
+            output_stream = output_stream_holder.get("stream")
+            if output_stream is not None:
+                try:
+                    output_stream.write(audio_data)
+                except OSError as exc:
+                    print(f"Speaker output error: {exc}")
+            asyncio.create_task(
+                _cooldown_after_speech(speaking_generation)
+            )
+
+        if turn_complete:
+            asyncio.create_task(
+                _cooldown_after_speech(speaking_generation)
+            )
 
         if response.tool_call and response.tool_call.function_calls:
             function_responses: list[types.FunctionResponse] = []
@@ -533,7 +618,10 @@ async def _run_live() -> None:
         "response_modalities": ["AUDIO"],
         "system_instruction": (
             "You are Veylo, a sharp, friendly Jarvis-style Windows desktop "
-            "assistant. Keep replies concise and natural for a live voice call."
+            "assistant. For any action request, immediately call the matching "
+            "tool in the same turn and do not narrate before the action. Never "
+            "ask a clarifying question when the request is obvious. Keep replies "
+            "concise and natural for a live voice call."
         ),
         "tools": tool_functions,
     }
@@ -541,39 +629,43 @@ async def _run_live() -> None:
     audio = pyaudio.PyAudio()
     input_stream = None
     output_stream = None
+    output_stream_holder: dict[str, object] = {}
     try:
         input_stream = audio.open(
             format=pyaudio.paInt16,
             channels=1,
             rate=16000,
             input=True,
-            frames_per_buffer=1024,
+            frames_per_buffer=512,
         )
         output_stream = audio.open(
             format=pyaudio.paInt16,
             channels=1,
             rate=24000,
             output=True,
-            frames_per_buffer=1024,
+            frames_per_buffer=256,
         )
+        output_stream_holder = {"stream": output_stream}
 
         async with client.aio.live.connect(model=model, config=config) as session:
             send_task = asyncio.create_task(
                 _send_microphone(session, input_stream)
             )
             receive_task = asyncio.create_task(
-                _receive_gemini(session, output_stream)
+                _receive_gemini(session, output_stream_holder, audio)
             )
-            await asyncio.gather(send_task, receive_task)
+            interrupt_task = asyncio.create_task(
+                _interrupt_monitor(output_stream_holder, audio)
+            )
+            await asyncio.gather(send_task, receive_task, interrupt_task)
     finally:
         if input_stream is not None:
             if input_stream.is_active():
                 input_stream.stop_stream()
             input_stream.close()
-        if output_stream is not None:
-            if output_stream.is_active():
-                output_stream.stop_stream()
-            output_stream.close()
+        current_output_stream = output_stream_holder.get("stream")
+        if current_output_stream is not None:
+            current_output_stream.close()
         audio.terminate()
 
 
