@@ -1,6 +1,11 @@
 import os
+import subprocess
+import webbrowser
+from datetime import datetime
+
 from dotenv import load_dotenv
 from google import genai
+from google.genai import types
 import pyaudio
 import pyttsx3
 import speech_recognition as sr
@@ -13,6 +18,60 @@ if not api_key:
 
 # 2. Initialize the Gemini client (reads GEMINI_API_KEY automatically or explicitly)
 client = genai.Client(api_key=api_key)
+
+
+def get_current_time() -> str:
+    """Return the current local date and time in a human-readable format."""
+    return datetime.now().astimezone().strftime("%A, %B %d, %Y at %I:%M:%S %p %Z")
+
+
+def open_website(url: str) -> str:
+    """Ensure a URL uses HTTPS and open it in the default web browser."""
+    url = url.strip()
+    if url.lower().startswith("http://"):
+        url = "https://" + url[7:]
+    elif not url.lower().startswith("https://"):
+        url = "https://" + url
+
+    opened = webbrowser.open(url)
+    if opened:
+        return f"Opened {url}."
+    return f"Could not open {url}."
+
+
+def open_app(app_name: str) -> str:
+    """Open a recognized Windows app and return a status message."""
+    app_name = app_name.strip().lower()
+    app_commands = {
+        "chrome": ["cmd", "/c", "start", "", "chrome"],
+        "notepad": ["notepad.exe"],
+        "calculator": ["calc.exe"],
+        "vscode": ["code"],
+        "code": ["code"],
+        "explorer": ["explorer.exe"],
+        "cmd": ["cmd.exe"],
+    }
+
+    if app_name == "spotify":
+        try:
+            os.startfile("spotify:")
+            return "Opened Spotify."
+        except OSError as exc:
+            return f"Could not open Spotify: {exc}"
+
+    command = app_commands.get(app_name)
+    if command is None:
+        return (
+            f"App '{app_name}' isn't recognized. Try chrome, notepad, calculator, "
+            "vscode, code, explorer, cmd, or spotify."
+        )
+
+    try:
+        subprocess.Popen(command)
+        return f"Opened {app_name}."
+    except OSError as exc:
+        return f"Could not open {app_name}: {exc}"
+
 
 def speak(text: str) -> None:
     """Print Veylo's reply and speak it out loud."""
@@ -86,6 +145,13 @@ def main() -> None:
             response = client.models.generate_content(
                 model="gemini-3.5-flash-lite",
                 contents=user_text,
+                config=types.GenerateContentConfig(
+                    tools=[get_current_time, open_website, open_app],
+                    system_instruction=(
+                        "You are Veylo, a concise Windows voice assistant. "
+                        "Keep spoken replies brief and plain text without Markdown."
+                    ),
+                ),
             )
         except Exception as exc:
             print(f"Gemini API error: {exc}")
