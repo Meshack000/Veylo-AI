@@ -1,7 +1,7 @@
+import asyncio
 import os
 import shutil
 import subprocess
-import threading
 import time
 import webbrowser
 from datetime import datetime
@@ -14,9 +14,6 @@ from google.genai import types
 import pyaudio
 import psutil
 import pyautogui
-import pyttsx3
-import speech_recognition as sr
-import msvcrt
 
 # 1. Load environment variables from the .env file into the process
 load_dotenv()
@@ -25,10 +22,11 @@ if not api_key:
     raise RuntimeError("Missing GEMINI_API_KEY in .env")
 
 # 2. Initialize the Gemini client (reads GEMINI_API_KEY automatically or explicitly)
-client = genai.Client(api_key=api_key)
+client = genai.Client(
+    api_key=api_key,
+    http_options={"api_version": "v1beta"},
+)
 pending_power_action: str | None = None
-active_engine = None
-speaking_event = threading.Event()
 
 
 def _location_path(location: str) -> Path:
@@ -436,167 +434,155 @@ def power_action(action: str) -> str:
     return "Power action isn't recognized. Use lock, sleep, restart, or shutdown."
 
 
-def stop_speaking() -> None:
-    """Immediately stop the active SAPI5 engine."""
-    global active_engine
-    if active_engine is not None:
-        active_engine.stop()
-    speaking_event.clear()
+tool_functions = [
+    get_current_time,
+    create_folder,
+    create_or_write_file,
+    search_files,
+    open_path,
+    move_or_rename,
+    open_app,
+    close_app,
+    open_website,
+    search_google,
+    play_on_youtube,
+    media_control,
+    get_system_status,
+    take_screenshot,
+    check_gmail_visually,
+    look_at_screen,
+    power_action,
+]
+tool_map = {function.__name__: function for function in tool_functions}
 
 
-def _tts_worker(clean_text: str) -> None:
-    """Play clean text on a fresh SAPI5 engine."""
-    global active_engine
+async def _send_microphone(session: object, input_stream: pyaudio.Stream) -> None:
+    """Continuously stream default-microphone PCM audio to Gemini Live."""
+    while True:
+        data = await asyncio.to_thread(
+            input_stream.read,
+            1024,
+            exception_on_overflow=False,
+        )
+        await session.send_realtime_input(
+            audio={"data": data, "mime_type": "audio/pcm"}
+        )
+
+
+async def _receive_gemini(
+    session: object,
+    output_stream: pyaudio.Stream,
+) -> None:
+    """Play Gemini Live audio, print transcripts, and execute tool calls."""
+    async for response in session.receive():
+        server_content = response.server_content
+        if server_content is not None:
+            if server_content.interrupted:
+                if output_stream.is_active():
+                    output_stream.stop_stream()
+                output_stream.start_stream()
+
+            if (
+                server_content.input_transcription
+                and server_content.input_transcription.text
+            ):
+                print(f"You: {server_content.input_transcription.text}")
+            if (
+                server_content.output_transcription
+                and server_content.output_transcription.text
+            ):
+                print(f"Veylo: {server_content.output_transcription.text}")
+
+        audio_data = response.data
+        if audio_data:
+            await asyncio.to_thread(output_stream.write, audio_data)
+
+        if response.tool_call and response.tool_call.function_calls:
+            function_responses: list[types.FunctionResponse] = []
+            for function_call in response.tool_call.function_calls:
+                name = function_call.name or ""
+                function = tool_map.get(name)
+                args = function_call.args or {}
+                if function is None:
+                    result = {"error": f"Unknown tool: {name}"}
+                else:
+                    try:
+                        result = await asyncio.to_thread(function, **args)
+                        result = {"output": str(result)}
+                    except Exception as exc:
+                        result = {"error": str(exc)}
+
+                function_responses.append(
+                    types.FunctionResponse(
+                        id=function_call.id,
+                        name=name,
+                        response=result,
+                    )
+                )
+
+            await session.send_tool_response(
+                function_responses=function_responses
+            )
+
+
+async def _run_live() -> None:
+    """Open the Gemini Live session and run mic/send and receive tasks."""
+    model = "gemini-live-1"
+    # Fallback: "gemini-4-live" is also available.
+    config = {
+        "response_modalities": ["AUDIO"],
+        "system_instruction": (
+            "You are Veylo, a sharp, friendly Jarvis-style Windows desktop "
+            "assistant. Keep replies concise and natural for a live voice call."
+        ),
+        "tools": tool_functions,
+    }
+
+    audio = pyaudio.PyAudio()
+    input_stream = None
+    output_stream = None
     try:
-        engine = pyttsx3.init("sapi5")
-        active_engine = engine
-        engine.setProperty("rate", 180)
-        engine.say(clean_text)
-        engine.runAndWait()
-    except Exception as exc:
-        print(f"TTS error: {exc}")
+        input_stream = audio.open(
+            format=pyaudio.paInt16,
+            channels=1,
+            rate=16000,
+            input=True,
+            frames_per_buffer=1024,
+        )
+        output_stream = audio.open(
+            format=pyaudio.paInt16,
+            channels=1,
+            rate=24000,
+            output=True,
+            frames_per_buffer=1024,
+        )
+
+        async with client.aio.live.connect(model=model, config=config) as session:
+            send_task = asyncio.create_task(
+                _send_microphone(session, input_stream)
+            )
+            receive_task = asyncio.create_task(
+                _receive_gemini(session, output_stream)
+            )
+            await asyncio.gather(send_task, receive_task)
     finally:
-        if active_engine is not None:
-            active_engine.stop()
-        active_engine = None
-        speaking_event.clear()
-
-
-def _interrupt_monitor() -> None:
-    """Stop TTS when Spacebar or Enter is pressed during playback."""
-    while speaking_event.is_set():
-        if msvcrt.kbhit():
-            key = msvcrt.getwch()
-            if key in {" ", "\r", "\n"}:
-                while active_engine is None and speaking_event.is_set():
-                    time.sleep(0.01)
-                stop_speaking()
-                break
-        time.sleep(0.01)
-
-
-def speak(text: str) -> None:
-    """Print and speak text on a background SAPI5 thread with barge-in."""
-    global active_engine
-    clean_text = text.replace("*", "").replace("#", "")
-    print(f"Veylo: {text}")
-    active_engine = None
-    speaking_event.set()
-    threading.Thread(
-        target=_tts_worker,
-        args=(clean_text,),
-        daemon=True,
-    ).start()
-    threading.Thread(
-        target=_interrupt_monitor,
-        daemon=True,
-    ).start()
-
-
-def print_default_microphone() -> None:
-    """Print the system default input device name using SpeechRecognition's device list."""
-    microphone_names = sr.Microphone.list_microphone_names()
-    try:
-        audio = pyaudio.PyAudio()
-        try:
-            default_name = str(audio.get_default_input_device_info().get("name", "Unknown"))
-        finally:
-            audio.terminate()
-    except OSError as exc:
-        print(f"Default microphone unavailable: {exc}")
-        return
-
-    if default_name in microphone_names:
-        print(f"Default microphone: {default_name}")
-    else:
-        print(f"Default microphone: {default_name} (not returned by SpeechRecognition)")
-
-
-def listen() -> str | None:
-    """Listen to the microphone and convert speech to text using Google's recognizer."""
-    recognizer = sr.Recognizer()
-    recognizer.pause_threshold = 1.2
-    try:
-        with sr.Microphone() as source:
-            print("\nListening...")
-            recognizer.adjust_for_ambient_noise(source, duration=1.0)
-            audio = recognizer.listen(source, timeout=5, phrase_time_limit=10)
-    except sr.WaitTimeoutError:
-        print("Listening timed out, trying again...")
-        return None
-
-    try:
-        text = recognizer.recognize_google(audio)
-        print(f"You: {text}")
-        return text
-    except sr.UnknownValueError:
-        print("(didn't catch that)")
-        return None
-    except sr.RequestError as exc:
-        print(f"Veylo: Speech recognition service error: {exc}")
-        return None
+        if input_stream is not None:
+            if input_stream.is_active():
+                input_stream.stop_stream()
+            input_stream.close()
+        if output_stream is not None:
+            if output_stream.is_active():
+                output_stream.stop_stream()
+            output_stream.close()
+        audio.terminate()
 
 
 def main() -> None:
-    print_default_microphone()
-    chat = client.chats.create(
-        model="gemini-3.5-flash-lite",
-        config=types.GenerateContentConfig(
-            tools=[
-                get_current_time,
-                create_folder,
-                create_or_write_file,
-                search_files,
-                open_path,
-                move_or_rename,
-                open_app,
-                close_app,
-                open_website,
-                search_google,
-                play_on_youtube,
-                media_control,
-                get_system_status,
-                take_screenshot,
-                check_gmail_visually,
-                look_at_screen,
-                power_action,
-            ],
-            system_instruction=(
-                "You are Veylo, a capable Windows Jarvis-style voice "
-                "assistant. Use these tools proactively when the user "
-                "asks for desktop actions, files, apps, web searches, "
-                "media control, system status, screenshots, or power "
-                "actions. Use screen vision tools when the user asks "
-                "about what's currently on screen or wants Gmail read "
-                "visually. Keep spoken replies short, natural, and plain "
-                "text without Markdown. For restart or shutdown, call "
-                "power_action once to request confirmation, ask the user "
-                "for clear spoken or text confirmation, then call "
-                "power_action again with the same action only after "
-                "that confirmation."
-            ),
-        ),
-    )
-    speak("Veylo online. Say exit or quit to stop.")
-    while True:
-        user_text = listen()
-        if not user_text:
-            continue
-
-        if user_text.strip().lower() in {"exit", "quit", "stop"}:
-            speak("Shutting down.")
-            break
-
-        # Send the transcribed speech to Gemini for a concise spoken-friendly reply
-        try:
-            response = chat.send_message(user_text)
-        except Exception as exc:
-            print(f"Gemini API error: {exc}")
-            speak("Sorry, I ran into an error contacting Gemini.")
-            continue
-
-        reply = (response.text or "I didn't get a response back.").strip()
-        speak(reply)
+    """Run Veylo's Gemini Live voice call until Ctrl+C."""
+    try:
+        asyncio.run(_run_live())
+    except KeyboardInterrupt:
+        print("\nVeylo stopped.")
 
 
 if __name__ == "__main__":
