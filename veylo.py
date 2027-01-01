@@ -1,6 +1,7 @@
 import os
 import shutil
 import subprocess
+import threading
 import time
 import webbrowser
 from datetime import datetime
@@ -15,6 +16,7 @@ import psutil
 import pyautogui
 import pyttsx3
 import speech_recognition as sr
+import msvcrt
 
 # 1. Load environment variables from the .env file into the process
 load_dotenv()
@@ -25,6 +27,8 @@ if not api_key:
 # 2. Initialize the Gemini client (reads GEMINI_API_KEY automatically or explicitly)
 client = genai.Client(api_key=api_key)
 pending_power_action: str | None = None
+active_engine = None
+speaking_event = threading.Event()
 
 
 def _location_path(location: str) -> Path:
@@ -432,15 +436,61 @@ def power_action(action: str) -> str:
     return "Power action isn't recognized. Use lock, sleep, restart, or shutdown."
 
 
+def stop_speaking() -> None:
+    """Immediately stop the active SAPI5 engine."""
+    global active_engine
+    if active_engine is not None:
+        active_engine.stop()
+    speaking_event.clear()
+
+
+def _tts_worker(clean_text: str) -> None:
+    """Play clean text on a fresh SAPI5 engine."""
+    global active_engine
+    try:
+        engine = pyttsx3.init("sapi5")
+        active_engine = engine
+        engine.setProperty("rate", 180)
+        engine.say(clean_text)
+        engine.runAndWait()
+    except Exception as exc:
+        print(f"TTS error: {exc}")
+    finally:
+        if active_engine is not None:
+            active_engine.stop()
+        active_engine = None
+        speaking_event.clear()
+
+
+def _interrupt_monitor() -> None:
+    """Stop TTS when Spacebar or Enter is pressed during playback."""
+    while speaking_event.is_set():
+        if msvcrt.kbhit():
+            key = msvcrt.getwch()
+            if key in {" ", "\r", "\n"}:
+                while active_engine is None and speaking_event.is_set():
+                    time.sleep(0.01)
+                stop_speaking()
+                break
+        time.sleep(0.01)
+
+
 def speak(text: str) -> None:
-    """Print Veylo's reply and speak it out loud."""
+    """Print and speak text on a background SAPI5 thread with barge-in."""
+    global active_engine
     clean_text = text.replace("*", "").replace("#", "")
     print(f"Veylo: {text}")
-    engine = pyttsx3.init("sapi5")
-    engine.setProperty("rate", 180)
-    engine.say(clean_text)
-    engine.runAndWait()
-    engine.stop()
+    active_engine = None
+    speaking_event.set()
+    threading.Thread(
+        target=_tts_worker,
+        args=(clean_text,),
+        daemon=True,
+    ).start()
+    threading.Thread(
+        target=_interrupt_monitor,
+        daemon=True,
+    ).start()
 
 
 def print_default_microphone() -> None:
@@ -465,7 +515,7 @@ def print_default_microphone() -> None:
 def listen() -> str | None:
     """Listen to the microphone and convert speech to text using Google's recognizer."""
     recognizer = sr.Recognizer()
-    recognizer.pause_threshold = 0.8
+    recognizer.pause_threshold = 1.2
     try:
         with sr.Microphone() as source:
             print("\nListening...")
@@ -480,7 +530,7 @@ def listen() -> str | None:
         print(f"You: {text}")
         return text
     except sr.UnknownValueError:
-        print("Veylo: Sorry, I didn't catch that.")
+        print("(didn't catch that)")
         return None
     except sr.RequestError as exc:
         print(f"Veylo: Speech recognition service error: {exc}")
@@ -489,6 +539,44 @@ def listen() -> str | None:
 
 def main() -> None:
     print_default_microphone()
+    chat = client.chats.create(
+        model="gemini-3.5-flash-lite",
+        config=types.GenerateContentConfig(
+            tools=[
+                get_current_time,
+                create_folder,
+                create_or_write_file,
+                search_files,
+                open_path,
+                move_or_rename,
+                open_app,
+                close_app,
+                open_website,
+                search_google,
+                play_on_youtube,
+                media_control,
+                get_system_status,
+                take_screenshot,
+                check_gmail_visually,
+                look_at_screen,
+                power_action,
+            ],
+            system_instruction=(
+                "You are Veylo, a capable Windows Jarvis-style voice "
+                "assistant. Use these tools proactively when the user "
+                "asks for desktop actions, files, apps, web searches, "
+                "media control, system status, screenshots, or power "
+                "actions. Use screen vision tools when the user asks "
+                "about what's currently on screen or wants Gmail read "
+                "visually. Keep spoken replies short, natural, and plain "
+                "text without Markdown. For restart or shutdown, call "
+                "power_action once to request confirmation, ask the user "
+                "for clear spoken or text confirmation, then call "
+                "power_action again with the same action only after "
+                "that confirmation."
+            ),
+        ),
+    )
     speak("Veylo online. Say exit or quit to stop.")
     while True:
         user_text = listen()
@@ -501,45 +589,7 @@ def main() -> None:
 
         # Send the transcribed speech to Gemini for a concise spoken-friendly reply
         try:
-            response = client.models.generate_content(
-                model="gemini-3.5-flash-lite",
-                contents=user_text,
-                config=types.GenerateContentConfig(
-                    tools=[
-                        get_current_time,
-                        create_folder,
-                        create_or_write_file,
-                        search_files,
-                        open_path,
-                        move_or_rename,
-                        open_app,
-                        close_app,
-                        open_website,
-                        search_google,
-                        play_on_youtube,
-                        media_control,
-                        get_system_status,
-                        take_screenshot,
-                        check_gmail_visually,
-                        look_at_screen,
-                        power_action,
-                    ],
-                    system_instruction=(
-                        "You are Veylo, a capable Windows Jarvis-style voice "
-                        "assistant. Use these tools proactively when the user "
-                        "asks for desktop actions, files, apps, web searches, "
-                        "media control, system status, screenshots, or power "
-                        "actions. Use screen vision tools when the user asks "
-                        "about what's currently on screen or wants Gmail read "
-                        "visually. Keep spoken replies short, natural, and plain "
-                        "text without Markdown. For restart or shutdown, call "
-                        "power_action once to request confirmation, ask the user "
-                        "for clear spoken or text confirmation, then call "
-                        "power_action again with the same action only after "
-                        "that confirmation."
-                    ),
-                ),
-            )
+            response = chat.send_message(user_text)
         except Exception as exc:
             print(f"Gemini API error: {exc}")
             speak("Sorry, I ran into an error contacting Gemini.")
